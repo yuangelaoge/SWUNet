@@ -36,33 +36,63 @@ LOG_FILE = APP_DIR / "swunet.log"
 PORTAL_HOST = "222.198.127.170"
 PORTAL_PORT = 80
 KEYCHAIN_SERVICE = "com.swunet.campus"
-LEGACY_KEYCHAIN_SERVICES = ()
+LEGACY_KEYCHAIN_SERVICES = ("com.david.swunet",)
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
 
 # macOS IP_BOUND_IF socket option (netinet/in.h: #define IP_BOUND_IF 25)
 IP_BOUND_IF = 25
 
-# Direct-IP captive portal probes (zero DNS dependency, immune to FakeIP / TUN)
-# Each tuple: (ip, path, host_header, online_checker_fn)
+# Direct-IP captive portal probes (zero DNS dependency, immune to FakeIP / TUN).
+# IMPORTANT: Do NOT include public DNS IPs (e.g. 223.5.5.5) as online probes — campus firewalls
+# frequently whitelist DNS servers, causing false-positive "online" reports while unauthenticated!
+# Each tuple: (ip, path, host_header, online_checker_fn(status, headers, body))
 PROBES = [
     (
         "17.253.144.10",
         "/hotspot-detect.html",
         "captive.apple.com",
-        lambda status, body: status == 200 and "<title>success</title>" in body.lower() and "<body>success</body>" in body.lower(),
+        lambda status, headers, body: (
+            status == 200
+            and "<title>success</title>" in body.lower()
+            and "<body>success</body>" in body.lower()
+        ),
     ),
     (
-        "223.5.5.5",
+        "180.101.50.188",
         "/",
-        "223.5.5.5",
-        lambda status, body: status in (200, 301, 302, 403, 404) and PORTAL_HOST not in body,
+        "www.baidu.com",
+        lambda status, headers, body: (
+            status in (200, 301, 302)
+            and PORTAL_HOST not in body
+            and PORTAL_HOST not in headers.get("location", "")
+            and (
+                "bws" in headers.get("server", "").lower()
+                or "baidu.com" in headers.get("location", "").lower()
+                or "baidu" in body.lower()
+            )
+        ),
     ),
     (
-        "123.123.123.123",
+        "1.1.1.1",
         "/",
-        "123.123.123.123",
-        lambda status, body: False,  # Only used to elicit Ruijie portal redirect when offline
+        "1.1.1.1",
+        lambda status, headers, body: (
+            status in (301, 302)
+            and PORTAL_HOST not in body
+            and PORTAL_HOST not in headers.get("location", "")
+            and "cloudflare" in headers.get("server", "").lower()
+            and headers.get("location", "").lower().startswith("https://1.1.1.1")
+        ),
     ),
+]
+
+# Probes used specifically to elicit Ruijie's captive portal redirect URL when unauthenticated.
+# 123.123.123.123 is SWU Ruijie's configured redirectUrl, so try it first.
+CAPTIVE_ELICIT_PROBES = [
+    ("123.123.123.123", "/", "123.123.123.123"),
+    ("180.101.50.188", "/", "www.baidu.com"),
+    ("17.253.144.10", "/hotspot-detect.html", "captive.apple.com"),
+    ("1.1.1.1", "/", "1.1.1.1"),
 ]
 
 DEFAULT_CONFIG = {
@@ -293,7 +323,9 @@ def extract_portal_url(status, headers, body_text):
     if loc:
         candidates.append(loc)
     candidates.extend(re.findall(r"(?:href|location(?:\.href)?)\s*=\s*['\"]([^'\"]+)['\"]", body_text, re.I))
-    candidates.extend(re.findall(r"https?://222\.198\.127\.170/eportal/[^\s'\"<>]+", body_text, re.I))
+    candidates.extend(re.findall(r"location\.(?:replace|assign)\(\s*['\"]([^'\"]+)['\"]\s*\)", body_text, re.I))
+    candidates.extend(re.findall(r"url\s*=\s*['\"]?(https?://[^'\"\s<>]+)", body_text, re.I))
+    candidates.extend(re.findall(r"https?://222\.198\.127\.170(?::\d+)?/eportal/[^\s'\"<>]+", body_text, re.I))
 
     for cand in candidates:
         cand = cand.replace("&amp;", "&").strip()
@@ -328,15 +360,60 @@ def pick_campus_interface():
     return ifaces[0], False
 
 
+def check_portal_auth(iface, local_ip):
+    """Query SWU Ruijie ePortal directly to check whether this device IP is authenticated.
+
+    Returns (auth_state, info_dict_or_none):
+      auth_state = True  -> portal confirms this IP is logged in (result success/wait + userIndex)
+      auth_state = False -> portal explicitly confirms NOT logged in (result fail or empty userIndex)
+      auth_state = None  -> portal API unreachable / invalid response (indeterminate)
+    """
+    info = fetch_online_user_info(iface)
+    if info is None:
+        return None, None
+    result = str(info.get("result") or "").lower()
+    user_index = str(info.get("userIndex") or "").strip()
+    portal_ip = str(info.get("userIp") or "").strip()
+    if result in ("success", "wait") and user_index:
+        if not portal_ip or not local_ip or portal_ip == local_ip:
+            return True, info
+    return False, info
+
+
+def elicit_portal_redirect(iface, timeout=2.5):
+    """Probe non-whitelisted HTTP endpoints over the physical interface to capture Ruijie's redirect URL."""
+    for probe_ip, probe_path, host_hdr in CAPTIVE_ELICIT_PROBES:
+        try:
+            status, headers, raw = bound_http_request(
+                probe_ip,
+                probe_path,
+                method="GET",
+                headers={"Host": host_hdr},
+                iface=iface,
+                timeout=timeout,
+            )
+            body = raw.decode("utf-8", "replace")
+            portal = extract_portal_url(status, headers, body)
+            if portal is not None:
+                return portal
+        except Exception as exc:
+            logger.debug("Captive elicit probe %s via %s error: %s", probe_ip, iface, exc)
+    return None
+
+
 def probe_network(iface_info=None, portal_reachable=None):
     """Probe network state directly via the physical campus interface.
 
+    Cross-checks BOTH SWU's ePortal session status (getOnlineUserInfo) AND strict external HTTP
+    probes so whitelisted IPs / DNS servers can never cause false-positive "online" reports.
+
     Returns dict:
-      state: 'online' | 'captive' | 'off_campus' | 'no_network'
+      state: 'online' | 'captive' | 'offline_unknown' | 'off_campus' | 'no_network'
       iface: str or None
       local_ip: str or None
       local_mac: str or None
       portal_url: ParseResult or None
+      portal_info: dict or None
       detail: str
     """
     if iface_info is None:
@@ -349,6 +426,7 @@ def probe_network(iface_info=None, portal_reachable=None):
             "local_ip": None,
             "local_mac": None,
             "portal_url": None,
+            "portal_info": None,
             "detail": "未连接 Wi-Fi 或有线网络",
         }
 
@@ -358,6 +436,7 @@ def probe_network(iface_info=None, portal_reachable=None):
         "local_ip": iface_info["ip"],
         "local_mac": iface_info["mac"],
         "portal_url": None,
+        "portal_info": None,
     }
 
     if not portal_reachable:
@@ -367,7 +446,27 @@ def probe_network(iface_info=None, portal_reachable=None):
             "detail": f"当前网络 ({iface} / {iface_info['ip']}) 非西南大学校园网",
         }
 
-    # On campus network! Probe direct IPs via IP_BOUND_IF (completely bypasses Clash/VPN TUN & DNS)
+    # Step 1: Query SWU Ruijie ePortal directly over en0 (~10-20ms, authoritative ground truth)
+    portal_auth, portal_info = check_portal_auth(iface, iface_info["ip"])
+    base["portal_info"] = portal_info
+
+    # If the portal explicitly says this device is NOT logged in, NEVER report "online"!
+    if portal_auth is False:
+        portal = elicit_portal_redirect(iface, timeout=2.5)
+        if portal is not None:
+            return {
+                **base,
+                "state": "captive",
+                "portal_url": portal,
+                "detail": "检测到校园网未认证，需要登录",
+            }
+        return {
+            **base,
+            "state": "offline_unknown",
+            "detail": "校园网未认证，但暂未捕获到认证跳转页",
+        }
+
+    # Step 2: Cross-check actual external connectivity via strict direct-IP HTTP probes
     for probe_ip, probe_path, host_hdr, online_fn in PROBES:
         try:
             status, headers, raw = bound_http_request(
@@ -376,7 +475,7 @@ def probe_network(iface_info=None, portal_reachable=None):
                 method="GET",
                 headers={"Host": host_hdr},
                 iface=iface,
-                timeout=3.0,
+                timeout=2.5,
             )
             body = raw.decode("utf-8", "replace")
             portal = extract_portal_url(status, headers, body)
@@ -387,7 +486,7 @@ def probe_network(iface_info=None, portal_reachable=None):
                     "portal_url": portal,
                     "detail": "检测到校园网认证拦截，需要登录",
                 }
-            if online_fn(status, body):
+            if online_fn(status, headers, body):
                 return {
                     **base,
                     "state": "online",
@@ -397,19 +496,20 @@ def probe_network(iface_info=None, portal_reachable=None):
             logger.debug("Probe %s via %s error: %s", probe_ip, iface, exc)
             continue
 
-    # Fallback: check ePortal getOnlineUserInfo directly
-    info = fetch_online_user_info(iface)
-    if info and info.get("userIndex"):
+    # All strict external probes failed or timed out — try Ruijie's redirectUrl once to see if captive
+    portal = elicit_portal_redirect(iface, timeout=2.0)
+    if portal is not None:
         return {
             **base,
-            "state": "online",
-            "detail": "校园网已认证在线",
+            "state": "captive",
+            "portal_url": portal,
+            "detail": "检测到校园网认证拦截，需要登录",
         }
 
     return {
         **base,
         "state": "offline_unknown",
-        "detail": "在校园网内但未捕获到认证跳转页",
+        "detail": "在校园网内但外网探测均超时（可能未认证或网关异常）",
     }
 
 
@@ -569,16 +669,26 @@ def perform_login(cfg, probe_result=None, retry_preempt=True):
                 return True, "校园网登录成功", False
 
             last_msg = str(res.get("message") or "服务器未返回原因")
-            # If blocked by 10s anti-preempt rule, wait and retry instead of switching service
-            if "10s" in last_msg or "抢占" in last_msg:
+            retryable_msg = (
+                "10s" in last_msg
+                or "抢占" in last_msg
+                or "concurrency" in last_msg.lower()
+            )
+            # If blocked by 10s anti-preempt or transient concurrency control, wait and retry instead of switching service
+            if retryable_msg:
                 break
             # If clearly password / account error, don't retry alternate service
             if "密码" in last_msg or "账号" in last_msg or "用户不存在" in last_msg:
                 return False, f"认证失败：{last_msg}", False
 
-        if ("10s" in last_msg or "抢占" in last_msg) and attempt + 1 < attempts:
-            logger.info("遇到 10 秒防抢占限制，5 秒后重试 (%d/%d)...", attempt + 1, attempts)
-            time.sleep(5)
+        if (
+            "10s" in last_msg
+            or "抢占" in last_msg
+            or "concurrency" in last_msg.lower()
+        ) and attempt + 1 < attempts:
+            wait_sec = 5 if ("10s" in last_msg or "抢占" in last_msg) else 3
+            logger.info("遇到限流/防抢占限制 (%s)，%d 秒后重试 (%d/%d)...", last_msg, wait_sec, attempt + 1, attempts)
+            time.sleep(wait_sec)
             # Refresh captive redirect in case queryString expired
             new_probe = probe_network()
             if new_probe["state"] == "online":
@@ -772,10 +882,14 @@ def run_daemon():
                 keep_fail_streak = 0
                 keep_next_retry_at = 0.0
                 smart_kicked_notified = False
-                # Refresh portal online details periodically (every 30s) or on state change
-                if prev_raw_state != "online" or (now_wall - last_info_fetch) >= 30.0:
+                # Reuse portal_info already fetched by probe_network() when available
+                info = probe_res.get("portal_info")
+                if info and info.get("userIndex"):
+                    cached_online_summary = parse_online_summary(info)
+                    last_info_fetch = now_wall
+                elif prev_raw_state != "online" or (now_wall - last_info_fetch) >= 30.0:
                     info = fetch_online_user_info(probe_res["iface"])
-                    if info:
+                    if info and info.get("userIndex"):
                         cached_online_summary = parse_online_summary(info)
                         last_info_fetch = now_wall
                 if mode == "pause":
@@ -856,6 +970,11 @@ def run_daemon():
                         wait_s = max(1, int(keep_next_retry_at - now_wall))
                         detail = f"等待重试自动登录（{wait_s}秒）"
 
+            elif raw_state == "offline_unknown":
+                cached_online_summary = {}
+                if prev_raw_state != "offline_unknown":
+                    logger.warning("校园网状态异常: %s", detail)
+
             elif raw_state in ("no_network", "off_campus"):
                 cached_online_summary = {}
                 smart_kicked_notified = False
@@ -875,8 +994,10 @@ def run_daemon():
             prev_raw_state = raw_state
             prev_net_sig = net_sig
 
+            # Poll faster while settling inside a wake/join window or recovering from offline_unknown
+            sleep_sec = 1.5 if (raw_state == "offline_unknown" and (now_wall <= smart_allow_until or mode == "keep")) else poll_interval
             # Interruptible sleep so SIGUSR1 / SIGUSR2 reacts within ~0.2s
-            deadline = time.monotonic() + poll_interval
+            deadline = time.monotonic() + sleep_sec
             while time.monotonic() < deadline:
                 if stop_requested["flag"] or check_requested["flag"] or wake_requested["flag"]:
                     break
@@ -901,6 +1022,7 @@ def format_status_text(snap):
         "kicked": "🟠 已被其他设备挤下线（未抢网）",
         "captive": "🟡 需要认证登录",
         "paused_captive": "⏸️  未登录（自动重连已暂停）",
+        "offline_unknown": "⚠️  未认证或外网异常",
         "off_campus": "⚪ 非西南大学校园网",
         "no_network": "⚪ 无网络连接",
         "error": "🔴 认证异常",
@@ -939,8 +1061,8 @@ def cmd_status(args):
         probe_res = probe_network()
         online_summary = {}
         if probe_res["state"] == "online" and probe_res["iface"]:
-            info = fetch_online_user_info(probe_res["iface"])
-            if info:
+            info = probe_res.get("portal_info") or fetch_online_user_info(probe_res["iface"])
+            if info and info.get("userIndex"):
                 online_summary = parse_online_summary(info)
         prev = load_status()
         display_state = probe_res["state"]

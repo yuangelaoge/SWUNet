@@ -217,6 +217,7 @@ class ControlWindowController: NSWindowController {
             case "kicked": statusTitleLabel.stringValue = "🟠 已被其他设备挤下线（模式一未抢网）"
             case "captive": statusTitleLabel.stringValue = "🟡 需要认证登录"
             case "paused_captive": statusTitleLabel.stringValue = "⏸️ 未登录（自动重连已暂停）"
+            case "offline_unknown": statusTitleLabel.stringValue = "⚠️ 未认证或外网异常"
             case "off_campus": statusTitleLabel.stringValue = "⚪ 非西南大学校园网"
             case "no_network": statusTitleLabel.stringValue = "⚪ 未连接网络"
             case "error": statusTitleLabel.stringValue = "🔴 认证异常"
@@ -340,6 +341,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             name: NSWorkspace.didWakeNotification,
             object: nil
         )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleWake),
+            name: NSWorkspace.screensDidWakeNotification,
+            object: nil
+        )
 
         let monitor = NWPathMonitor()
         var firstPath = true
@@ -434,6 +441,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "captive", "error":
             button.image = makeSymbol("wifi.exclamationmark")
             button.title = " 待连"
+        case "offline_unknown":
+            button.image = makeSymbol("wifi.exclamationmark")
+            button.title = " 异常"
         case "paused_captive":
             button.image = makeSymbol("pause.circle")
             button.title = " 暂停"
@@ -441,8 +451,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             button.image = makeSymbol("wifi.slash")
             button.title = ""
         default:
-            button.image = makeSymbol("wifi")
-            button.title = " SWU"
+            button.image = makeSymbol("wifi.slash")
+            button.title = " ..."
         }
     }
 
@@ -470,6 +480,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "kicked": stateLabel = "🟠 已被其他设备挤下线（未抢网）"
         case "captive": stateLabel = "🟡 需要认证登录"
         case "paused_captive": stateLabel = "⏸️ 未登录（已暂停自动重连）"
+        case "offline_unknown": stateLabel = "⚠️ 未认证或外网异常"
         case "off_campus": stateLabel = "⚪ 非西南大学校园网"
         case "no_network": stateLabel = "⚪ 未连接网络"
         case "error": stateLabel = "🔴 认证异常"
@@ -748,7 +759,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 try daemonPlist.write(to: dPath, atomically: true, encoding: .utf8)
                 try menuPlist.write(to: mPath, atomically: true, encoding: .utf8)
 
-                for oldLabel in ["com.swunet.daemon"] {
+                for oldLabel in ["com.david.swunet.daemon", "com.swunet.daemon"] {
                     let p = Process()
                     p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
                     p.arguments = ["bootout", "gui/\(uid)/\(oldLabel)"]
