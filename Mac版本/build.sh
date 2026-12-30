@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-VERSION="${1:-v1.0.0}"
+VERSION="${1:-v1.0.1}"
 OUT_DIR="${SCRIPT_DIR}/dist"
 APP_BUNDLE="${OUT_DIR}/SWUNet.app"
 
