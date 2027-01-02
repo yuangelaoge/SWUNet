@@ -5,6 +5,10 @@
 <h1 align="center">SWUNet</h1>
 
 <p align="center">
+  <strong>简体中文</strong> &nbsp;|&nbsp; <a href="README_EN.md">English</a>
+</p>
+
+<p align="center">
   <strong>西南大学（SWU）校园网自动登录与多设备防互挤助手</strong>
 </p>
 
